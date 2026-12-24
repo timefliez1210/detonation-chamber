@@ -11,7 +11,7 @@ mkdir -p ~/.pi/agent/skills/detonate
 cp SKILL.md ~/.pi/agent/skills/detonate/SKILL.md
 ```
 
-Pi learns to pipe untrusted content into `detonate` via its bash tool and act on the exit code.
+Pi learns to run `detonate` on outside content via its bash tool before reading it and act on the exit code.
 
 ## Extension (registers a `detonate` tool)
 

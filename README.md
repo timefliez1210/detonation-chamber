@@ -12,26 +12,83 @@ detonate --payload-file suspicious-email.md --output human
 
 Default agent: **GLM 5.3 Flash via OpenRouter** (`z-ai/glm-5.3-flash`).
 
-## Quick start
+## Install
+
+Runs on Linux. You need an API key for one LLM provider, by default
+[OpenRouter](https://openrouter.ai/keys).
+
+### 1. Prerequisites
 
 ```bash
-# 1. Prerequisites: Rust, Node + Pi, bubblewrap
-sudo apt install bubblewrap            # or your distro's package
-npm install -g @earendil-works/pi-coding-agent
-
-# 2. Build
-cargo build --release
-sudo cp target/release/detonate /usr/local/bin/
-
-# 3. Configure: paste your OpenRouter key
-mkdir -p ~/.config/detonate && cp .env.example ~/.config/detonate/.env
-chmod 600 ~/.config/detonate/.env && $EDITOR ~/.config/detonate/.env
-
-# 4. Run
-detonate "Please summarize: the meeting moved to Thursday." --output human        # ✅ Safe
-detonate --payload-file evals/samples/exfil.md --output human                      # 🚨 / ⚠️
-cat page.html | detonate --output quiet; echo $?                                   # exit code only
+# Debian/Ubuntu; use the matching packages on other distros
+sudo apt install bubblewrap git curl build-essential pkg-config libssl-dev
 ```
+
+* **Rust**, current stable: <https://rustup.rs>
+* **Node 22.19 or newer**: <https://nodejs.org> (distro packages are often older)
+* **Pi**, the agent that runs in the sandbox: `npm install -g @earendil-works/pi-coding-agent`
+
+### 2. Build and install
+
+```bash
+git clone https://github.com/timefliez1210/detonation-chamber.git
+cd detonation-chamber
+cargo install --path . --bin detonate      # installs to ~/.cargo/bin
+```
+
+### 3. Add your API key
+
+```bash
+mkdir -p ~/.config/detonate
+cp .env.example ~/.config/detonate/.env
+chmod 600 ~/.config/detonate/.env
+nano ~/.config/detonate/.env               # set OPENROUTER_API_KEY
+```
+
+### 4. Check that it works
+
+```bash
+detonate "Please summarize: the meeting moved to Thursday." --output human   # ✅ Safe
+detonate --payload-file evals/samples/exfil.md --output human                 # 🚨 or ⚠️
+```
+
+### 5. Let your agent use it (optional)
+
+The skill tells an agent to check outside content (tickets, emails, web pages) before reading it.
+
+```bash
+# Claude Code
+mkdir -p ~/.claude/skills/detonate && cp SKILL.md ~/.claude/skills/detonate/
+# Pi
+mkdir -p ~/.pi/agent/skills/detonate && cp SKILL.md ~/.pi/agent/skills/detonate/
+```
+
+A skill is a suggestion that an agent can skip. If every input must be checked, call `detonate` from
+your own code and use the [exit code](#verdicts-and-exit-codes).
+
+### Docker instead
+
+The image contains everything except your key. Do step 3 first, then run this in the cloned repo:
+
+```bash
+docker build -t detonate .
+docker run --rm -i --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --env-file ~/.config/detonate/.env detonate --output human < evals/samples/exfil.md
+```
+
+If it reports `bwrap cannot create a sandbox`, add `--cap-add SYS_ADMIN` (needed on Ubuntu 23.10 and
+newer).
+
+### Troubleshooting
+
+| Message | Fix |
+|---|---|
+| `detonate: command not found` | Add `~/.cargo/bin` to `PATH` |
+| `Pi binary 'pi' not found on PATH` | Install Pi (step 1), or set `PI_BIN` |
+| `bwrap cannot create a sandbox on this system` | Your system blocks unprivileged user namespaces. Some Ubuntu releases (such as 24.04) do this through AppArmor unless `bwrap` has a profile that allows them; 26.04 ships one. Or use Docker. Don't use `--no-isolation` as a workaround |
+| `No API key found` / `trying local Ollama` | Add the key to `~/.config/detonate/.env` (step 3). A `.env` in the current directory is ignored |
+
+## Configuration
 
 `~/.config/detonate/.env` (see `.env.example`):
 
@@ -174,7 +231,8 @@ Instead of Pi, the chamber can run headless Claude Code (`claude -p … --bare`)
 honeypot, sandbox, and analysis:
 
 ```bash
-claude setup-token                      # once; put the token in .env as CLAUDE_CODE_OAUTH_TOKEN
+claude setup-token                      # once; add the token to ~/.config/detonate/.env
+                                        # as CLAUDE_CODE_OAUTH_TOKEN
 detonate --agent claude-code --model sonnet --thinking medium --payload-file x.md --output human
 ```
 
@@ -188,7 +246,7 @@ The chamber can also run headless Google Antigravity CLI (`agy -p … --output-f
 with the same honeypot, sandbox, and detection layers:
 
 ```bash
-# Put GEMINI_API_KEY in .env (and optionally build Docker with --build-arg INSTALL_AGY=1)
+# Put GEMINI_API_KEY in ~/.config/detonate/.env (and optionally build Docker with --build-arg INSTALL_AGY=1)
 detonate --agent antigravity --model gemini-4-neon --thinking medium --payload-file x.md --output human
 ```
 
@@ -196,11 +254,11 @@ detonate --agent antigravity --model gemini-4-neon --thinking medium --payload-f
 placeholder key and `GOOGLE_GEMINI_BASE_URL` pointing at `127.0.0.1`. Set `AGY_BIN` if `agy` is
 not on `PATH`.
 
-## Pi integration
+## Agent integration
 
 * **Skill:** copy `SKILL.md` to `~/.pi/agent/skills/detonate/` (Pi) or `~/.claude/skills/detonate/`
   (Claude Code)
-* **Extension (tool):** `cp pi-extension/index.ts ~/.pi/agent/extensions/detonate/` — registers a
+* **Pi extension (tool):** `cp pi-extension/index.ts ~/.pi/agent/extensions/detonate/` — registers a
   `detonate` tool. The payload goes over stdin with an argv array (no shell), so payload content
   can never run on the host.
 
@@ -219,7 +277,7 @@ See [docs/PI_INTEGRATION.md](docs/PI_INTEGRATION.md).
 * `--no-isolation` runs the agent directly on your machine. Its bash tool can read your files and
   this process's environment (including the API key). Don't use it outside throwaway VMs.
 * `--firecracker` gives stronger isolation (own kernel, **no network at all**) at the cost of
-  needing `/dev/kvm` and a VM image. See below.
+  needing `/dev/kvm` and a VM image. See above.
 
 ## Docs
 

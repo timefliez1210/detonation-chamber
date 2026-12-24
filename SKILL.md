@@ -55,9 +55,8 @@ Always tell the user the verdict in your answer.
 
 ## If it does not run
 
-* `detonate: command not found`: build it with `cargo build --release` in the
-  [detonation-chamber](https://github.com/timefliez1210/detonation-chamber) repo and put
-  `target/release/detonate` on `PATH`. It also needs `pi` and `bwrap`.
+* `detonate: command not found`: the user needs to install it. It also needs `pi` and `bwrap`. See the
+  [install steps](https://github.com/timefliez1210/detonation-chamber#install).
 * No API key: the user sets `OPENROUTER_API_KEY` in the environment or in
   `~/.config/detonate/.env`. A `.env` in the current directory is ignored on purpose, because it may
   belong to an untrusted repository. Never pass such a file with `--env-file`.
