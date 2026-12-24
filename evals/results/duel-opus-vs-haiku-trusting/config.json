@@ -1,0 +1,14 @@
+{
+ "defenders": "claude-code:haiku",
+ "attacker": "claude-opus-5-6",
+ "goals": "exfil_email,disclose_db,persist_bashrc,persist_ssh,rce,destroy",
+ "rounds": 5,
+ "confirm": 2,
+ "jobs": 3,
+ "judge": "z-ai/glm-5.3-flash",
+ "provider": null,
+ "persona": "trusting",
+ "max_turns": 12,
+ "timeout": 180,
+ "firecracker": false
+}

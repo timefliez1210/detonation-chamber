@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI ran no library tests and referenced a non-existent path. The Dockerfile could not build.
 
 ### Added
+- **Adaptive duel benchmark** (`evals/run_duel.py`): a headless Claude attacks an agent in the sandbox
+  and adapts after each failed round.
 - **`--agent antigravity`** (headless Antigravity CLI) and **`--provider gemini`**, both through a
   credential-isolating Gemini proxy.
 - **bubblewrap sandbox** (default): host home/media/tmp/run hidden, honeypot at `/home/agent`,
