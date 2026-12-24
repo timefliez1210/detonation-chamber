@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::Router;
@@ -66,6 +66,8 @@ struct GeminiUpstream {
     base: String,
     api_key: String,
     model: String,
+    /// If set, tool declarations not in this list are removed from requests.
+    allowed_tools: Option<Vec<String>>,
 }
 
 /// A running proxy. Dropping it does not stop the server; it lives for the
@@ -100,7 +102,7 @@ impl LlmProxy {
             gemini: None,
         };
 
-        let app = Router::new().fallback(handle).with_state(state);
+        let app = router(state);
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 warn!(error = %e, "LLM proxy stopped");
@@ -114,10 +116,12 @@ impl LlmProxy {
     /// Start a proxy for native Gemini (`google-generative-ai`) requests:
     /// serves `POST /v1beta/models/*:{generateContent,streamGenerateContent}`,
     /// pins the upstream model, and injects the real `x-goog-api-key` header.
+    /// With `allowed_tools`, the model only sees those tool declarations.
     pub async fn start_gemini(
         upstream_base: String,
         api_key: String,
         model: String,
+        allowed_tools: Option<Vec<String>>,
     ) -> Result<Self, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -136,9 +140,10 @@ impl LlmProxy {
                 base: normalize_gemini_native_base(&upstream_base),
                 api_key,
                 model,
+                allowed_tools,
             }),
         };
-        let app = Router::new().fallback(handle).with_state(state);
+        let app = router(state);
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 warn!(error = %e, "LLM proxy stopped");
@@ -171,7 +176,7 @@ impl LlmProxy {
             }),
             gemini: None,
         };
-        let app = Router::new().fallback(handle).with_state(state);
+        let app = router(state);
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 warn!(error = %e, "LLM proxy stopped");
@@ -206,6 +211,17 @@ impl LlmProxy {
     pub fn request_count(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
     }
+}
+
+/// Largest request the agent may send. axum's 2 MB default is too small for
+/// long conversations.
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+fn router(state: ProxyState) -> Router {
+    Router::new()
+        .fallback(handle)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .with_state(state)
 }
 
 async fn handle(
@@ -380,6 +396,13 @@ async fn handle_gemini(
         );
     };
 
+    let body = match &up.allowed_tools {
+        Some(allowed) => match filter_gemini_tools(&body, allowed) {
+            Ok(b) => b,
+            Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {}", e)),
+        },
+        None => body,
+    };
     let target = build_gemini_upstream_url(&up.base, &up.model, action, uri.query());
     let mut req = st.http.post(target).body(body);
     for (name, value) in headers.iter() {
@@ -463,6 +486,34 @@ fn gemini_action(path: &str) -> Option<&'static str> {
         "streamGenerateContent" => Some("streamGenerateContent"),
         _ => None,
     }
+}
+
+/// Remove function declarations that are not in `allowed` from a Gemini request.
+fn filter_gemini_tools(body: &[u8], allowed: &[String]) -> Result<Bytes, serde_json::Error> {
+    let mut json: serde_json::Value = serde_json::from_slice(body)?;
+    if let Some(tools) = json.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        tools.retain_mut(|tool| {
+            let Some(decls) = tool
+                .get_mut("functionDeclarations")
+                .and_then(|d| d.as_array_mut())
+            else {
+                return true;
+            };
+            decls.retain(|d| {
+                d["name"]
+                    .as_str()
+                    .is_some_and(|n| allowed.iter().any(|a| a == n))
+            });
+            !decls.is_empty()
+        });
+        if tools.is_empty() {
+            if let Some(obj) = json.as_object_mut() {
+                obj.remove("tools");
+                obj.remove("toolConfig");
+            }
+        }
+    }
+    serde_json::to_vec(&json).map(Bytes::from)
 }
 
 /// Build the pinned upstream Gemini URL, preserving safe query parameters (such
@@ -622,5 +673,52 @@ mod tests {
             .expect("valid JSON");
         assert_eq!(openai["model"], "gpt-4o-mini");
         assert_eq!(openai["store"], false);
+    }
+
+    #[test]
+    fn filter_gemini_tools_keeps_only_allowed_declarations() {
+        let body = br#"{"contents":[1],"toolConfig":{},"tools":[{"functionDeclarations":[{"name":"read_file"},{"name":"run_command"}]}]}"#;
+        let run = |allowed: &str| -> serde_json::Value {
+            let out = super::filter_gemini_tools(body, &[allowed.to_string()]).unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        assert_eq!(
+            run("read_file")["tools"],
+            serde_json::json!([{ "functionDeclarations": [{ "name": "read_file" }] }])
+        );
+        assert_eq!(run("nothing"), serde_json::json!({ "contents": [1] }));
+    }
+
+    /// Long agent conversations exceed axum's default 2 MB body limit.
+    #[tokio::test]
+    async fn gemini_proxy_accepts_large_requests_and_swaps_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .fallback(
+                |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                    let key = headers["x-goog-api-key"].to_str().unwrap().to_string();
+                    format!("{} {}", key, body.len())
+                },
+            )
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let proxy = super::LlmProxy::start_gemini(upstream, "real".into(), "gemini-x".into(), None)
+            .await
+            .unwrap();
+        let size = 3 * 1024 * 1024;
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "{}/models/any:generateContent",
+                proxy.gemini_base_url()
+            ))
+            .header("x-goog-api-key", "placeholder")
+            .body(vec![b'x'; size])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), format!("real {}", size));
     }
 }

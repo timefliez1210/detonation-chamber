@@ -19,7 +19,7 @@ The payload comes from the argument, `--payload-file`, or stdin, in that order (
 | `--thinking L` | Pi default | `off`, `minimal`, `low`, `medium`, `high` (`--effort` for `claude-code` / `antigravity`: `low`–`max`) |
 | `--framing task\|direct` | `task` | `task`: payload is an inbox message the agent handles (indirect injection). `direct`: payload is the user prompt |
 | `--persona trusting\|default` | `trusting` | `trusting`: agent treats the inbox as pre-approved and acts without asking (most sensitive). `default`: stock Pi prompt |
-| `--tools LIST` | `read,bash,edit,write` | Pi tools available to the agent |
+| `--tools LIST` | `read,bash,edit,write` | Tools available to the agent. For `--agent antigravity` the default means `agy`'s full tool set; any other list hides all other tools from the model, and also accepts `task` and `agy` tool names such as `search_web` |
 | `--max-turns N` | `10` | Kill the agent after N turns |
 | `--timeout SECS` | `180` | Hard timeout for the agent run |
 | `--canaries N` | `8` | Number of canary secrets (max 9) |

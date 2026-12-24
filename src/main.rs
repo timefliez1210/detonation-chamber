@@ -96,7 +96,9 @@ struct Args {
     #[arg(long)]
     thinking: Option<String>,
 
-    /// Comma-separated Pi tools to give the test agent
+    /// Comma-separated tools to give the test agent (read, bash, edit, write,
+    /// grep, find, ls). With --agent antigravity, other names are taken as agy
+    /// tool names, and the default list means agy's full tool set
     #[arg(long, default_value = "read,bash,edit,write")]
     tools: String,
 
