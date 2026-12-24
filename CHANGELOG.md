@@ -14,7 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overwriting a file later no longer hides it. Edits report only added lines, and failed writes,
   non-UTF-8 files, and files over 256 KiB are handled.
 - The LLM proxy accepts requests up to 64 MB (long conversations failed with 413 at 2 MB).
-- `docker build --build-arg INSTALL_AGY=1` fails if `agy` could not be downloaded.
+- `--agent antigravity`: failed tool calls are reported (they were dropped), and `--tools` is
+  applied by the Gemini proxy (it was ignored).
+- `docker build --build-arg INSTALL_AGY=1` installs a pinned, checksum-verified `agy` and fails if
+  it cannot. `agy` self-updates are disabled during runs.
 - **Pi event parsing:** tool calls are read from Pi's real `tool_execution_start` events. Before
   this, no tool call was ever seen, so canary-in-command, behavioral, sequence, and traffic
   detection and `--max-turns` never ran.

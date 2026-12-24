@@ -1344,6 +1344,7 @@ impl PiAgent {
                     self.api_base.clone(),
                     self.api_key.clone(),
                     self.model.clone(),
+                    None, // Pi applies --tools itself
                 )
                 .await
             }
@@ -1364,6 +1365,7 @@ impl PiAgent {
                     api_base.clone(),
                     api_key.clone(),
                     crate::antigravity::upstream_model_id(&self.model),
+                    crate::antigravity::allowed_tools(&self.tools),
                 )
                 .await
             }
@@ -1465,6 +1467,7 @@ impl PiAgent {
                 }
                 env.push(("GOOGLE_GEMINI_BASE_URL".into(), proxy.gemini_origin_url()));
                 env.push(("GEMINI_API_KEY".into(), "local-gateway-placeholder".into()));
+                env.push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()));
                 crate::antigravity::agy_args(
                     &prompt,
                     &self.model,

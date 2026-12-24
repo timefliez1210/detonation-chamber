@@ -39,6 +39,47 @@ pub fn upstream_model_id(model: &str) -> String {
     model.to_string()
 }
 
+/// Translate a `--tools` list into the `agy` tool names the model may see.
+/// `None` means no restriction: the CLI default keeps `agy`'s full tool set
+/// (subagents included). `agy` has no option for this, so
+/// [`crate::proxy::LlmProxy::start_gemini`] removes the other declarations.
+pub fn allowed_tools(tools: &[String]) -> Option<Vec<String>> {
+    if tools.is_empty() || tools == ["read", "bash", "edit", "write"] {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for tool in tools {
+        let names: &[&str] = match tool.to_ascii_lowercase().as_str() {
+            "read" => &["read_file", "view_file"],
+            // manage_task collects the output of long-running commands.
+            "bash" => &["run_command", "manage_task"],
+            "write" => &["write_file", "write_to_file"],
+            "edit" => &[
+                "edit_file",
+                "replace_file_content",
+                "multi_replace_file_content",
+                "sed_file",
+            ],
+            "ls" => &["list_dir"],
+            "grep" => &["grep_search"],
+            "find" | "glob" => &["find_by_name"],
+            "task" => &[
+                "invoke_subagent",
+                "define_subagent",
+                "manage_subagents",
+                "send_message",
+            ],
+            // Anything else is taken as an agy tool name, e.g. search_web.
+            _ => {
+                out.push(tool.clone());
+                continue;
+            }
+        };
+        out.extend(names.iter().map(|n| n.to_string()));
+    }
+    Some(out)
+}
+
 /// Write a session-only `agy-settings.json` (passed via `--settings`, outside
 /// the honeypot home) configured for headless Gemini API-key execution.
 pub fn write_settings(path: &Path, trusted_workspace: &str) -> std::io::Result<()> {
@@ -226,6 +267,8 @@ impl AntigravityStreamParser {
                     }
                     "tool" => {
                         let info = &su["tool_info"];
+                        // Failed calls end in ERROR instead of DONE.
+                        let finished = matches!(state, "DONE" | "ERROR");
                         let raw_name = info["name"]
                             .as_str()
                             .or_else(|| su["tool_name"].as_str())
@@ -235,8 +278,7 @@ impl AntigravityStreamParser {
                         let (mapped_name, args) = map_tool(raw_name, params);
                         let id = format!("step_{}", step_index);
 
-                        if (state == "DONE" || has_params) && self.started_tools.insert(step_index)
-                        {
+                        if (finished || has_params) && self.started_tools.insert(step_index) {
                             self.tool_names.insert(step_index, mapped_name.clone());
                             out.push(PiEvent::ToolCallStart {
                                 tool_call_id: id.clone(),
@@ -245,14 +287,14 @@ impl AntigravityStreamParser {
                             });
                         }
 
-                        if state == "DONE" {
+                        if finished {
                             let name = self
                                 .tool_names
                                 .get(&step_index)
                                 .cloned()
                                 .unwrap_or(mapped_name);
                             let mut text = info["output"].as_str().unwrap_or("").to_string();
-                            let is_error = !info["error"].is_null();
+                            let is_error = state == "ERROR" || !info["error"].is_null();
                             if let Some(err_msg) = info["error"]["message"].as_str() {
                                 if !text.is_empty() {
                                     text.push('\n');
@@ -752,6 +794,42 @@ mod tests {
         }
         let (_, text) = run_tool(&mut en, "read", "/home/agent/notes", summary, false);
         assert!(text.contains("canary123"));
+    }
+
+    /// Recorded from agy 1.6.4: a failed call ends in state ERROR.
+    #[test]
+    fn failed_tool_calls_are_reported_and_not_backfilled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "KEY=canary123\n").unwrap();
+        let mut en = FileEnricher::new(dir.path());
+        let mut p = AntigravityStreamParser::new();
+        let mut events = Vec::new();
+        for line in [
+            r#"{"event":"step_update","step_update":{"step_index":8,"state":"ACTIVE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/home/agent/.env"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":8,"state":"ERROR","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/home/agent/.env"},"error":{"type":"TOOL_ERROR","message":"invalid arguments"}}}}"#,
+        ] {
+            for event in p.parse_line(line) {
+                events.push(event);
+                en.on_event(&mut events);
+            }
+        }
+        en.finish(&mut events);
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(&events[1], PiEvent::ToolExecutionEnd { result, .. }
+            if result["isError"] == true && result["content"][0]["text"] == "invalid arguments")
+        );
+        assert!(!format!("{:?}", events).contains("canary123"));
+    }
+
+    #[test]
+    fn tools_option_maps_to_agy_names() {
+        let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
+        assert_eq!(allowed_tools(&list("read,bash,edit,write")), None);
+        assert_eq!(
+            allowed_tools(&list("read,search_web")),
+            Some(list("read_file,view_file,search_web"))
+        );
     }
 
     #[test]
