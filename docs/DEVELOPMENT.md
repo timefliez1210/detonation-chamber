@@ -2,10 +2,10 @@
 
 ## Prerequisites
 
-* Rust (stable; edition 2021, uses `std::sync::LazyLock` → 1.80+)
-* Node + Pi: `npm install -g @earendil-works/pi-coding-agent`
+* Rust, current stable (dependencies need 1.89+), plus `pkg-config` and OpenSSL headers
+* Node 22.19+ and Pi: `npm install -g @earendil-works/pi-coding-agent`
 * bubblewrap (`bwrap`) with unprivileged user namespaces enabled
-* An OpenRouter key in `.env` for live runs and evals (unit tests need no key)
+* An OpenRouter key in `~/.config/detonate/.env` (or `.env` in this repo, for the eval scripts) for live runs and evals (unit tests need no key)
 
 ## Build and test
 

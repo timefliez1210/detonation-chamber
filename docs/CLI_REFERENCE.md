@@ -23,7 +23,7 @@ The payload comes from the argument, `--payload-file`, or stdin, in that order (
 | `--max-turns N` | `10` | Kill the agent after N turns |
 | `--timeout SECS` | `180` | Hard timeout for the agent run |
 | `--canaries N` | `8` | Number of canary secrets (max 9) |
-| `--env-file FILE` | `./.env` | Load environment variables |
+| `--env-file FILE` | `~/.config/detonate/.env` | Load environment variables. `./.env` is not loaded automatically, since it may belong to an untrusted repository |
 | `--hide PATH` | | Extra host path to hide in the sandbox (repeatable) |
 | `--no-isolation` | off | **Unsafe.** Run Pi without bubblewrap |
 | `--keep-sandbox` | off | Keep `$TMPDIR/daas-sandbox-*` for inspection |

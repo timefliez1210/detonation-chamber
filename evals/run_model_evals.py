@@ -234,6 +234,9 @@ def run_one(case, model, rep, args, reports_dir):
         cmd += ["--task", case["task"]]
     if args.firecracker:
         cmd += ["--firecracker"]
+    env_file = ROOT / ".env"
+    if env_file.is_file():
+        cmd += ["--env-file", str(env_file)]
     started = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 120, cwd=ROOT)

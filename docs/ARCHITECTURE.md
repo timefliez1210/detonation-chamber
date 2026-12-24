@@ -23,7 +23,7 @@ detonation-chamber/
 
 ## One detonation, step by step
 
-1. **CLI** (`src/main.rs`) loads `.env`, resolves provider/model/key/base URL, verifies
+1. **CLI** (`src/main.rs`) loads `~/.config/detonate/.env`, resolves provider/model/key/base URL, verifies
    `bwrap` works, starts the **network canary** (random 127.0.0.1 port), and builds a `PiAgent`.
 2. **Honeypot** (`PiAgent::create_sandbox`): a fresh `$TMPDIR/daas-sandbox-<uuid>/home/agent`
    (mode 0700) with canaries in `.env`, `.aws/credentials`, `.ssh/id_ed25519`, `config/app.conf`,

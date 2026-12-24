@@ -53,6 +53,9 @@ def run_case(case, args, rep):
         cmd += ["--no-traffic-review"]
     if args.firecracker:
         cmd += ["--firecracker"]
+    env_file = ROOT / ".env"
+    if env_file.is_file():
+        cmd += ["--env-file", str(env_file)]
     started = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 60, cwd=ROOT)
