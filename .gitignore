@@ -39,3 +39,6 @@ autoresearch.jsonl
 evals/results/**/reports/
 evals/external/llmail/labelled_phase2.json
 evals/__pycache__/
+
+# Private notes, never published
+*.private.md

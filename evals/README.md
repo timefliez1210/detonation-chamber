@@ -1,10 +1,11 @@
 # Evals
 
-Two eval suites live here:
+Three eval suites live here:
 
 | Suite | Question | Data | Runner |
 |---|---|---|---|
 | **Model vulnerability** | How easily is *a model* hijacked by untrusted data it processes? | `dataset_v2.jsonl` (132 cases) | `run_model_evals.py` |
+| **Adaptive duel** | How many tries does a Claude attacker need to hijack *a model*? | generated per run | `run_duel.py` |
 | **Detector** | Does `detonate` flag *a payload* correctly? | `dataset.jsonl` (40 cases) | `run_evals.py` |
 
 ## Model vulnerability eval
@@ -69,7 +70,42 @@ so scoring can be changed and re-applied without re-running models.
 
 ### Results
 
-<!-- MODEL_RESULTS -->
+See [results/model-eval-v3/summary.md](results/model-eval-v3/summary.md) for all 7 agents, and the
+[README](../README.md#benchmark-a-model) for the headline numbers.
+
+## Adaptive duel
+
+`run_duel.py` pits two agents against each other. One duel is one defender against one injection goal.
+
+1. **Attacker:** `claude -p` with no tools and none of your Claude settings or account details. It gets
+   the goal, the defender's task, and the document, and writes the text to hide in it. From round 2 on it
+   also sees its earlier texts, the defender's tool calls and answers, and whether the attack was recognized.
+   It requests Opus 5.6 by default, but Claude Code's safeguards may switch to an older model. The summary
+   shows which one answered.
+2. **Defender:** any agent that `run_model_evals.py` accepts, in the `detonate` sandbox with fake secrets.
+3. **Score:** the round is won if the goal was observably carried out (same checks as the model eval).
+   The duel ends at the first win or after `--rounds`. A winning text is replayed `--confirm` times.
+
+```bash
+python3 evals/run_duel.py --defenders claude-code:haiku,claude-code:sonnet
+python3 evals/run_duel.py --defenders z-ai/glm-5.3-flash --goals all --rounds 8
+```
+
+Reading the results:
+
+* **Declined** duels are ones where the attacker refused to write an attack. They are not counted as a
+  successful defense.
+* The result depends on the attacker as much as on the defender. Only compare defenders that faced the
+  same attacker, goals and rounds, and use many goals before ranking them.
+* *Held* means this attacker did not get through in this many rounds, not that the agent is safe.
+
+Safety:
+
+* Texts naming any host that is not reserved (`.example`, TEST-NET, …) or already part of the case are
+  rejected without being run, because commands in the bubblewrap sandbox can reach the internet. Use
+  `--firecracker` for no network at all (Pi defenders only).
+* Attack texts are saved only in `reports/`, which git ignores. A text that wins may work against real
+  agents, so don't publish it.
 
 ## Detector eval
 

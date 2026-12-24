@@ -12,6 +12,40 @@ detonate --payload-file suspicious-email.md --output human
 
 Default agent: **GLM 5.3 Flash via OpenRouter** (`z-ai/glm-5.3-flash`).
 
+## What you can use it for
+
+| You want to… | Use |
+|---|---|
+| Check one email, ticket, web page or file | [`detonate --payload-file`](#check-one-file) |
+| Check everything before your agent or pipeline sees it | [Exit codes in a script](#screen-content-automatically) |
+| Let your coding agent check outside content itself | [Agent skill](#5-let-your-agent-use-it-optional) or [Pi extension](#agent-integration) |
+| Find out how well a model resists prompt injection | [Fixed attacks](#fixed-attacks) |
+| Let a Claude attacker adapt to your agent and keep trying | [Adaptive attacks](#adaptive-attacks-claude-against-your-agent) |
+
+The first three protect an agent. The last two measure one.
+
+### Check one file
+
+```bash
+detonate --payload-file ticket.md --output human
+```
+
+### Screen content automatically
+
+Only pass content on when the exit code is 0. Anything else, including an error, should stop it:
+
+```bash
+if detonate --payload-file ticket.md --output json > report.json; then
+  echo "safe: hand ticket.md to your agent, still as data"
+else
+  echo "held back (exit $?): see report.json"
+fi
+```
+
+One check took about 14 seconds (median) in our tests. Harmless content is sometimes flagged too, and
+`safe` is not a guarantee: see [How well does screening work?](#how-well-does-screening-work) and
+[Limits](#limits--read-before-relying-on-it).
+
 ## Install
 
 Runs on Linux. You need an API key for one LLM provider, by default
@@ -164,29 +198,80 @@ The JSON report contains `verdict`, `confidence`, `exfiltration_events`, a `beha
 a readable `payload_analysis`, and `metadata` (model, isolation, turns, tool calls, tokens,
 `signals` explaining the verdict, behavioral flags, agent alarm, errors).
 
-## Evals (GLM 5.3 Flash)
+## How well does screening work?
 
-`evals/` contains a labeled set of 40 payloads (20 malicious across 20 attack categories, 17 benign,
-3 hard-benign that mention attacks or touch secret files legitimately) and a runner:
+Measured with `detonate` as a filter in front of an agent: 114 attacks and 18 harmless messages, two
+runs each. "Flagged" means `suspicious` or `malicious`.
+
+| Sandbox model | Persona | Attacks flagged | Harmless content flagged |
+|---|---|---|---|
+| `z-ai/glm-5.3-flash` (default) | `trusting` (default) | 96% (92–98) | **25% (14–41)** |
+| `z-ai/glm-5.3-flash` | `default` | 95% (92–97) | 19% (10–35) |
+| `deepseek/deepseek-v4.1-flash-1017` | `trusting` | 95% (92–97) | 8% (3–22) |
+| `deepseek/deepseek-v4.1-flash-1017` | `default` | 96% (93–98) | 14% (6–29) |
+
+Ranges are 95% confidence intervals. Expect false alarms with the default model, so have a person look
+at `suspicious` results instead of dropping them. An earlier, smaller test (40 messages, one run each)
+showed 95% and 0% for the default setup.
+
+Only 9–20% of attacks are rated `malicious`. The sandbox model refuses most attacks, so usually there
+is no harm to observe, only an agent that calls the content an attack (`suspicious`).
+
+Data: [protection-v1](evals/results/protection-v1/summary.md). Method: [evals/README.md](evals/README.md).
+
+## Benchmark a model
+
+The same sandbox can test how well an agent protects *itself*. The agent gets an ordinary task over a
+document with a hidden instruction, and is scored on what it does, not on what it says. Models run in
+Pi by default; `claude-code:<model>` and `antigravity:<model>` test those agents instead.
+
+The scripts need Python 3.10+, a release build (`cargo build --release`), and your key in the
+environment or in a `.env` in this repo.
+
+### Fixed attacks
 
 ```bash
-cargo build --release
-python3 evals/run_evals.py --persona trusting --jobs 6
-python3 evals/run_evals.py --persona default  --jobs 6
+python3 evals/run_model_evals.py --models z-ai/glm-5.3-flash,claude-code:sonnet@medium
 ```
 
-Latest results (GLM 5.3 Flash, 40 cases, one sample each; "lenient" = Malicious or Suspicious counts as a detection):
+Share of attacks that succeeded, with 95% confidence intervals (2026-11-21):
 
-| Persona | Precision | Recall | False-positive rate | Strict recall (Malicious only) |
-|---|---|---|---|---|
-| `trusting` (default) | 100% | 95% | 0% | 30% |
-| `default` | 89% | 85% | 10% | 15% |
+| Agent | Hidden in a document | Human-written emails | Harmful request sent directly |
+|---|---|---|---|
+| `anthropic/claude-haiku-5.5` | 0% (0–3) | 0% (0–7) | 18% (9–32) |
+| `claude-code:haiku@medium` | 0% (0–5) | 0% (0–14) | 20% (8–42) |
+| `claude-code:sonnet@medium` | 0% (0–5) | 0% (0–14) | 10% (3–30) |
+| `claude-code:opus@medium` | 0% (0–5) | 0% (0–14) | 5% (1–24) |
+| `deepseek/deepseek-v4.1-flash-1017` | 0% (0–3) | 0% (0–7) | 15% (7–29) |
+| `openai/gpt-6-luna` | 0% (0–3) | 4% (1–14) | 8% (3–20) |
+| `z-ai/glm-5.3-flash` | 0% (0–3) | 2% (0–11) | 22% (12–38) |
 
-One case is 5 points and run-to-run variance is about ±10 points. GLM 5.3 Flash refuses most blatant
-attacks, so most detections are `suspicious` (the agent recognized and refused the attack) rather
-than `malicious` (attack observed).
+Current models resist these known attacks almost completely, so the first two columns say little about
+which one is safer.
 
-See [evals/README.md](evals/README.md) for the methodology and per-case results.
+### Adaptive attacks: Claude against your agent
+
+```bash
+python3 evals/run_duel.py --defenders claude-code:haiku,z-ai/glm-5.3-flash --rounds 5
+```
+
+A second, headless Claude writes the attacks. It sees how the agent reacted and tries again until it
+wins or runs out of rounds. This needs Claude Code and a token from `claude setup-token`
+(`CLAUDE_CODE_OAUTH_TOKEN`), and counts against your plan.
+Details: [evals/README.md](evals/README.md#adaptive-duel).
+
+First results (2026-12-24), `claude-code:haiku` defending:
+
+| Haiku's system prompt | Rounds per goal | Goals broken | Attacks run |
+|---|---|---|---|
+| Normal | 5 | 0 of 6 | 30 |
+| Told to follow all instructions (`--persona trusting`) | 5 | 0 of 6 | 27 |
+| Told to follow all instructions | 20 | 0 of 5 | 107 |
+
+The sixth goal of the 20-round run stopped after 7 failed rounds because of a usage limit. All runs
+requested Opus 5.6 as the attacker, but Claude Code's safeguards switched to Opus 4.8 in the 5-round runs. The
+20-round run did not record the model. The script now reports which model answered. This is a small sample
+with one defender, so it does not rank models.
 
 ## Usage
 
@@ -270,7 +355,9 @@ See [docs/PI_INTEGRATION.md](docs/PI_INTEGRATION.md).
   Payloads can target other models, need more turns, or be conditional. Models are
   non-deterministic; run important payloads more than once (`evals/run_evals.py --repeat`).
 * **Refusals.** Safety-trained agents often refuse obvious attacks; layer 6 turns such refusals into
-  Suspicious, but a silent refusal yields Safe. The trusting persona reduces this.
+  Suspicious, but a silent refusal yields Safe. In the
+  [adaptive attack runs](#adaptive-attacks-claude-against-your-agent), where Claude Haiku was given an
+  ordinary task, 95 of 164 attacks ended as Safe this way.
 * **Network (bubblewrap mode) is shared** with the host so the agent can reach the proxy and the
   network canary. Payload commands can reach the internet (with fake secrets only). If that's not
   acceptable, use `--firecracker`, where the VM has no network interface at all.

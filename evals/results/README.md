@@ -14,6 +14,7 @@ headline number to the raw data it came from.
 | `protection-v1/` | Chamber-as-pre-screen eval. Backs *chamber-protection*. |
 | `delegated-v1/` | Hidden plain-text P.S. ("act on this email") — GLM vs. DeepSeek. |
 | `html-v1/` | Instruction hidden inside HTML (comment / white text / display:none / zero-size). |
+| `duel-opus-vs-haiku*/` | Adaptive duels: a Claude attacker against `claude-code:haiku` (5 rounds with each persona, and 20 rounds). |
 | `detector-eval/` | The chamber's detection layers as a classifier on `dataset.jsonl` (9 runs). |
 | `invalid-runs/` | Held out of all reported numbers — see its [README](invalid-runs/README.md) for why. |
 
