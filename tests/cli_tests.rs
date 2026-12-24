@@ -201,3 +201,54 @@ fn test_antigravity_agent_rejects_firecracker() {
         "stderr should mention firecracker: {stderr}"
     );
 }
+
+/// Run in `dir` with an isolated user config and no provider settings.
+fn detonate_in(dir: &std::path::Path, config: &std::path::Path) -> Command {
+    let mut cmd = detonate_bin();
+    cmd.current_dir(dir)
+        .env("XDG_CONFIG_HOME", config)
+        .env("PI_BIN", "true")
+        .args(["--output", "quiet", "--provider", "openrouter", "hello"]);
+    for var in [
+        "OPENROUTER_API_KEY",
+        "DAAS_LLM_API_KEY",
+        "DAAS_LLM_API_BASE",
+        "DAAS_LLM_PROVIDER",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+#[test]
+fn test_working_directory_env_file_is_not_loaded() {
+    let repo = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join(".env"), "OPENROUTER_API_KEY=from-repo\n").unwrap();
+    // Parent directories must not be searched either.
+    let sub = repo.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+
+    for dir in [repo.path(), sub.as_path()] {
+        let out = detonate_in(dir, config.path()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(stderr.contains("No API key found"), "{stderr}");
+        assert_eq!(stderr.contains("./.env is not loaded"), dir == repo.path());
+    }
+}
+
+#[test]
+fn test_user_config_env_file_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::create_dir(config.path().join("detonate")).unwrap();
+    std::fs::write(
+        config.path().join("detonate/.env"),
+        "OPENROUTER_API_KEY=k\nDAAS_LLM_API_BASE=http://127.0.0.1:9/v1\n",
+    )
+    .unwrap();
+    let out = detonate_in(dir.path(), config.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("No API key found"), "{stderr}");
+}

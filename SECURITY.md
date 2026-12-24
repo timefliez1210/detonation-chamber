@@ -33,4 +33,5 @@ Please report anything that lets a payload:
   canary), so payload commands can reach the internet. Use `--firecracker` for a VM with no network
   interface (only vsock tunnels to the proxy and canary) and a separate kernel.
 - Hide additional data mounts with `--hide PATH`.
-- Keep keys in `.env` (gitignored) or the environment; never commit them.
+- Keep keys in `~/.config/detonate/.env` or the environment; never commit them. `./.env` is not loaded,
+  so an untrusted repository cannot redirect requests and receive your key.

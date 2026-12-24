@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **API key leak through `./.env` (breaking):** `detonate` loaded a `.env` from the working directory or
+  any parent. Run inside an untrusted repository, that file could set `DAAS_LLM_API_BASE` and receive
+  the operator's API key. Settings now come from `~/.config/detonate/.env`, or `--env-file`.
+- `SKILL.md`: agents now run the check for everyday requests ("take care of this ticket"), before
+  reading the content. Also documents timeouts, missed attacks, and setup.
 - **Sandbox mount leak:** a standalone agent binary such as `~/.local/bin/agy` exposed the whole
   directory above `bin` (all of `~/.local`) to the agent, read-only. Only the binary is mounted now.
 - `--agent antigravity`: file contents are read back when each tool call finishes, so deleting or

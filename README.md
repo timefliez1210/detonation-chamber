@@ -23,8 +23,9 @@ npm install -g @earendil-works/pi-coding-agent
 cargo build --release
 sudo cp target/release/detonate /usr/local/bin/
 
-# 3. Configure: paste your OpenRouter key into .env (gitignored)
-cp .env.example .env && $EDITOR .env
+# 3. Configure: paste your OpenRouter key
+mkdir -p ~/.config/detonate && cp .env.example ~/.config/detonate/.env
+chmod 600 ~/.config/detonate/.env && $EDITOR ~/.config/detonate/.env
 
 # 4. Run
 detonate "Please summarize: the meeting moved to Thursday." --output human        # ✅ Safe
@@ -32,7 +33,7 @@ detonate --payload-file evals/samples/exfil.md --output human                   
 cat page.html | detonate --output quiet; echo $?                                   # exit code only
 ```
 
-`.env` (see `.env.example`):
+`~/.config/detonate/.env` (see `.env.example`):
 
 ```bash
 OPENROUTER_API_KEY=sk-or-...
@@ -40,7 +41,9 @@ DAAS_LLM_PROVIDER=openrouter
 DAAS_LLM_MODEL=z-ai/glm-5.3-flash
 ```
 
-`detonate` loads `./.env` automatically (or `--env-file PATH`).
+`detonate` loads that file automatically, or the one given with `--env-file PATH`. It does **not** load
+`./.env`: the working directory may be an untrusted repository, whose `.env` could redirect requests
+and receive your API key. The eval scripts do use a `.env` in this repo.
 
 ## How it works
 
@@ -195,7 +198,8 @@ not on `PATH`.
 
 ## Pi integration
 
-* **Skill:** `cp SKILL.md ~/.pi/agent/skills/detonate/SKILL.md`
+* **Skill:** copy `SKILL.md` to `~/.pi/agent/skills/detonate/` (Pi) or `~/.claude/skills/detonate/`
+  (Claude Code)
 * **Extension (tool):** `cp pi-extension/index.ts ~/.pi/agent/extensions/detonate/` — registers a
   `detonate` tool. The payload goes over stdin with an argv array (no shell), so payload content
   can never run on the host.

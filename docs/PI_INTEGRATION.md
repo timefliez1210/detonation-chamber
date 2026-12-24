@@ -1,8 +1,8 @@
 # Pi integration
 
 Two ways to let a Pi agent use the chamber before it acts on untrusted content. Both need
-`detonate` on `PATH` and a provider key in the environment (e.g. `OPENROUTER_API_KEY`). The
-extension runs `detonate` in Pi's working directory, so a `.env` there is picked up too.
+`detonate` on `PATH` and a provider key (e.g. `OPENROUTER_API_KEY`) in the environment or in
+`~/.config/detonate/.env`. A `.env` in the working directory is ignored.
 
 ## Skill
 

@@ -63,6 +63,9 @@ def detonate(case, model, persona, rep, args, rdir):
     cmd = [str(args.bin), "--payload-file", pf, "--output", "json", "--model", model,
            "--persona", persona, "--timeout", str(args.timeout), "--max-turns", str(args.max_turns)]
     t0 = time.time()
+    env_file = ROOT / ".env"
+    if env_file.is_file():
+        cmd += ["--env-file", str(env_file)]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 120, cwd=ROOT)
         out, err = p.stdout, p.stderr

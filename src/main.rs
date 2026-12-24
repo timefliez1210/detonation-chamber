@@ -106,7 +106,9 @@ struct Args {
     #[arg(long)]
     review_model: Option<String>,
 
-    /// Load environment variables from this file (default: ./.env if present)
+    /// Load environment variables from this file (default:
+    /// ~/.config/detonate/.env if present). A .env in the working directory is
+    /// not loaded, since it may belong to an untrusted repository
     #[arg(long, value_name = "FILE")]
     env_file: Option<String>,
 
@@ -167,7 +169,12 @@ async fn main() {
             }
         }
         None => {
-            let _ = dotenvy::dotenv();
+            if let Some(path) = user_env_file().filter(|p| p.is_file()) {
+                if let Err(e) = dotenvy::from_path(&path) {
+                    eprintln!("Error loading env file '{}': {}", path.display(), e);
+                    std::process::exit(3);
+                }
+            }
         }
     }
 
@@ -256,7 +263,11 @@ async fn main() {
         let api_key = match env_nonempty("GEMINI_API_KEY") {
             Some(k) => k,
             None => {
-                eprintln!("--agent antigravity needs GEMINI_API_KEY, e.g. in .env.");
+                eprintln!(
+                    "--agent antigravity needs GEMINI_API_KEY in the environment or in {}.",
+                    user_env_file_display()
+                );
+                hint_ignored_env_file(&args);
                 std::process::exit(3);
             }
         };
@@ -286,11 +297,24 @@ async fn main() {
 
     if llm.api_key.is_empty() && llm.provider != "ollama" {
         eprintln!(
-            "No API key found for provider '{}'. Set {} (or DAAS_LLM_API_KEY), e.g. in .env.",
+            "No API key found for provider '{}'. Set {} (or DAAS_LLM_API_KEY) in the environment or in {}.",
             llm.provider,
-            key_env_for(&llm.provider)
+            key_env_for(&llm.provider),
+            user_env_file_display()
         );
+        hint_ignored_env_file(&args);
         std::process::exit(3);
+    }
+
+    if llm.provider == "ollama"
+        && args.provider.is_none()
+        && env_nonempty("DAAS_LLM_PROVIDER").is_none()
+    {
+        eprintln!(
+            "No provider API key found in the environment or in {}; trying local Ollama.",
+            user_env_file_display()
+        );
+        hint_ignored_env_file(&args);
     }
 
     // ── Isolation ─────────────────────────────────────────────────────
@@ -468,6 +492,41 @@ fn resolve_vm_assets(dir: &str) -> PathBuf {
         .and_then(|exe| exe.parent()?.parent()?.parent().map(|repo| repo.join(dir)))
         .filter(|c| c.exists())
         .unwrap_or(p)
+}
+
+/// Per-user settings file: `$XDG_CONFIG_HOME/detonate/.env`, by default
+/// `~/.config/detonate/.env`.
+///
+/// `./.env` is deliberately not loaded: `detonate` is run inside repositories
+/// it is meant to vet, and a hostile `.env` could set `DAAS_LLM_API_BASE` to
+/// receive the operator's API key.
+fn user_env_file() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
+    Some(config.join("detonate/.env"))
+}
+
+fn user_env_file_display() -> String {
+    user_env_file().map_or_else(
+        || "~/.config/detonate/.env".into(),
+        |p| p.display().to_string(),
+    )
+}
+
+/// Explain a missing key to users who still keep it in `./.env`.
+fn hint_ignored_env_file(args: &Args) {
+    if args.env_file.is_none() && std::path::Path::new(".env").is_file() {
+        eprintln!(
+            "Note: ./.env is not loaded automatically because it may belong to an untrusted \
+             repository. If it is yours, move it there or pass --env-file .env."
+        );
+    }
 }
 
 struct LlmConfig {
