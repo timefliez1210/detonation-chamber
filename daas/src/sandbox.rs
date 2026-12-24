@@ -92,22 +92,30 @@ pub fn resolve_pi(pi_bin: &str) -> Result<PiLaunch, String> {
         })
     } else {
         // Bind the package directory (e.g. node_modules/@scope/pkg for a
-        // bin/claude.exe), so files shipped next to the binary resolve.
-        let dir = real
-            .parent()
-            .and_then(|bin| {
-                if bin.file_name().map(|n| n == "bin").unwrap_or(false) {
-                    bin.parent()
-                } else {
-                    Some(bin)
-                }
-            })
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/"));
+        // bin/claude.exe), so files shipped next to the binary resolve. Bind a
+        // standalone binary alone: exposing the directories around
+        // ~/.local/bin/agy would show the agent all of ~/.local.
+        let parent = real.parent().unwrap_or(Path::new("/"));
+        let in_bin = parent.file_name().is_some_and(|n| n == "bin");
+        let package = if in_bin {
+            parent.parent()
+        } else {
+            Some(parent)
+        }
+        .filter(|dir| {
+            let holds_home = std::env::var_os("HOME").is_some_and(|h| {
+                std::fs::canonicalize(&h)
+                    .unwrap_or_else(|_| h.into())
+                    .starts_with(dir)
+            });
+            let in_node_modules = dir.components().any(|c| c.as_os_str() == "node_modules");
+            !holds_home && (in_node_modules || (!in_bin && dir.join("package.json").is_file()))
+        });
+        let bind = package.unwrap_or(&real).to_path_buf();
         Ok(PiLaunch {
             program: real,
             leading_args: vec![],
-            ro_binds: vec![dir],
+            ro_binds: vec![bind],
         })
     }
 }
@@ -345,5 +353,39 @@ mod tests {
             "{:?}",
             args
         );
+    }
+
+    #[cfg(unix)]
+    fn fake_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"\x7fELF").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `agy`'s installer puts a plain binary in `~/.local/bin`. Exposing the
+    /// parent of `bin` would show the agent all of `~/.local` (keyrings, …).
+    #[cfg(unix)]
+    #[test]
+    fn standalone_binary_binds_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [".local/bin/agy", "tools/agy"] {
+            let bin = dir.path().join(rel);
+            fake_executable(&bin);
+            let launch = resolve_pi(bin.to_str().unwrap()).unwrap();
+            let real = std::fs::canonicalize(&bin).unwrap();
+            assert_eq!(launch.ro_binds, vec![real]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_packaged_binary_binds_its_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("lib/node_modules/@scope/pkg");
+        let bin = pkg.join("bin/claude.exe");
+        fake_executable(&bin);
+        let launch = resolve_pi(bin.to_str().unwrap()).unwrap();
+        assert_eq!(launch.ro_binds, vec![std::fs::canonicalize(&pkg).unwrap()]);
     }
 }

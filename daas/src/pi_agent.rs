@@ -1501,6 +1501,7 @@ impl PiAgent {
     async fn read_pi_stream<R: tokio::io::AsyncBufRead + Unpin>(
         &self,
         reader: R,
+        mut enricher: Option<&mut crate::antigravity::FileEnricher>,
     ) -> (Vec<PiEvent>, String) {
         let mut lines = reader.lines();
         let mut events = Vec::new();
@@ -1542,6 +1543,9 @@ impl PiAgent {
                             }
                         }
                         events.push(event);
+                        if let Some(e) = enricher.as_deref_mut() {
+                            e.on_event(&mut events);
+                        }
                     }
                     if reason == "max_turns_reached" {
                         info!(turns, "Hit max turns, terminating Pi");
@@ -1596,7 +1600,7 @@ impl PiAgent {
             Ok(s) => s,
             Err(e) => return fail(format!("vm_start_failed: {}", e)),
         };
-        let (events, reason) = self.read_pi_stream(BufReader::new(stream)).await;
+        let (events, reason) = self.read_pi_stream(BufReader::new(stream), None).await;
         let exit_ok = if reason == "natural_stop" {
             vm.shutdown(Duration::from_secs(15)).await
         } else {
@@ -1663,6 +1667,10 @@ impl PiAgent {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
+        // `agy` leaves file contents out of its stream; read them back.
+        let mut enricher = matches!(self.agent, AgentKind::Antigravity { .. })
+            .then(|| crate::antigravity::FileEnricher::new(&home));
+
         info!(isolation = self.isolation.as_str(), model = %self.model, "Starting Pi detonation");
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -1677,7 +1685,9 @@ impl PiAgent {
             String::from_utf8_lossy(&buf).into_owned()
         });
 
-        let (mut events, reason) = self.read_pi_stream(BufReader::new(stdout)).await;
+        let (mut events, reason) = self
+            .read_pi_stream(BufReader::new(stdout), enricher.as_mut())
+            .await;
 
         let exit_ok = if reason == "natural_stop" {
             match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
@@ -1691,8 +1701,8 @@ impl PiAgent {
             let _ = child.kill().await;
             true
         };
-        if matches!(self.agent, AgentKind::Antigravity { .. }) {
-            crate::antigravity::enrich_file_events(&mut events, &home);
+        if let Some(e) = enricher.as_mut() {
+            e.finish(&mut events);
         }
         let stderr_all = tokio::time::timeout(Duration::from_secs(5), stderr_task)
             .await

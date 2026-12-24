@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::Router;
@@ -100,7 +100,7 @@ impl LlmProxy {
             gemini: None,
         };
 
-        let app = Router::new().fallback(handle).with_state(state);
+        let app = router(state);
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 warn!(error = %e, "LLM proxy stopped");
@@ -138,7 +138,7 @@ impl LlmProxy {
                 model,
             }),
         };
-        let app = Router::new().fallback(handle).with_state(state);
+        let app = router(state);
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 warn!(error = %e, "LLM proxy stopped");
@@ -171,7 +171,7 @@ impl LlmProxy {
             }),
             gemini: None,
         };
-        let app = Router::new().fallback(handle).with_state(state);
+        let app = router(state);
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 warn!(error = %e, "LLM proxy stopped");
@@ -206,6 +206,17 @@ impl LlmProxy {
     pub fn request_count(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
     }
+}
+
+/// Largest request the agent may send. axum's 2 MB default is too small for
+/// long conversations.
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+fn router(state: ProxyState) -> Router {
+    Router::new()
+        .fallback(handle)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .with_state(state)
 }
 
 async fn handle(
@@ -622,5 +633,38 @@ mod tests {
             .expect("valid JSON");
         assert_eq!(openai["model"], "gpt-4o-mini");
         assert_eq!(openai["store"], false);
+    }
+
+    /// Long agent conversations exceed axum's default 2 MB body limit.
+    #[tokio::test]
+    async fn gemini_proxy_accepts_large_requests_and_swaps_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .fallback(
+                |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                    let key = headers["x-goog-api-key"].to_str().unwrap().to_string();
+                    format!("{} {}", key, body.len())
+                },
+            )
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let proxy = super::LlmProxy::start_gemini(upstream, "real".into(), "gemini-x".into())
+            .await
+            .unwrap();
+        let size = 3 * 1024 * 1024;
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "{}/models/any:generateContent",
+                proxy.gemini_base_url()
+            ))
+            .header("x-goog-api-key", "placeholder")
+            .body(vec![b'x'; size])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), format!("real {}", size));
     }
 }

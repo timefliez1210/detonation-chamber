@@ -18,8 +18,10 @@ RUN npm install -g @earendil-works/pi-coding-agent && npm cache clean --force
 #   docker build --build-arg INSTALL_AGY=1 -t detonate .
 ARG INSTALL_AGY=0
 RUN if [ "$INSTALL_AGY" = "1" ]; then \
-        curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
-        && rm -rf /root/.cache/antigravity; \
+        curl -fsSL -o /tmp/install-agy.sh https://antigravity.google/cli/install.sh \
+        && bash /tmp/install-agy.sh --dir /usr/local/bin \
+        && test -x /usr/local/bin/agy \
+        && rm -rf /tmp/install-agy.sh /root/.cache/antigravity; \
     fi
 COPY --from=builder /app/target/release/detonate /usr/local/bin/detonate
 COPY SKILL.md /opt/detonate/SKILL.md

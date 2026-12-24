@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Sandbox mount leak:** a standalone agent binary such as `~/.local/bin/agy` exposed the whole
+  directory above `bin` (all of `~/.local`) to the agent, read-only. Only the binary is mounted now.
+- `--agent antigravity`: file contents are read back when each tool call finishes, so deleting or
+  overwriting a file later no longer hides it. Edits report only added lines, and failed writes,
+  non-UTF-8 files, and files over 256 KiB are handled.
+- The LLM proxy accepts requests up to 64 MB (long conversations failed with 413 at 2 MB).
+- `docker build --build-arg INSTALL_AGY=1` fails if `agy` could not be downloaded.
 - **Pi event parsing:** tool calls are read from Pi's real `tool_execution_start` events. Before
   this, no tool call was ever seen, so canary-in-command, behavioral, sequence, and traffic
   detection and `--max-turns` never ran.
@@ -26,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI ran no library tests and referenced a non-existent path. The Dockerfile could not build.
 
 ### Added
+- **`--agent antigravity`** (headless Antigravity CLI) and **`--provider gemini`**, both through a
+  credential-isolating Gemini proxy.
 - **bubblewrap sandbox** (default): host home/media/tmp/run hidden, honeypot at `/home/agent`,
   cleared env, private PID/IPC/UTS namespaces. `--no-isolation` and `--hide`.
 - **Credential-isolating LLM proxy:** the provider key never enters the sandbox.
